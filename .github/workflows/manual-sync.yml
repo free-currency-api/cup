@@ -1,0 +1,127 @@
+name: Manual Sync to BunnyCDN
+
+on:
+  # Allows you to run this workflow manually from the Actions tab in your repository
+  workflow_dispatch:
+
+jobs:
+  sync-and-upload:
+    runs-on: ubuntu-latest
+    
+    steps:
+      # Step 1: Checks out your repository to access the tracking log file
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # Step 2: Install jq, a command-line JSON processor
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      # Step 3: Run the synchronization logic using shell commands
+      - name: Download, Process, and Upload
+        env:
+          BUNNY_ZONE: ${{ secrets.BUNNY_ZONE }}
+          BUNNY_STORAGE_KEY: ${{ secrets.BUNNY_STORAGE_KEY }}
+        run: |
+          set -e # Exit script immediately if any command fails
+
+          echo "🚀 Starting the sync process..."
+          JSON_URL="https://registry.npmjs.org/@fawazahmed0/currency-api"
+          JSON_FILE="currency-api.json"
+          TRACKING_FILE="processed_versions.log"
+          
+          # Ensure the tracking file exists before we start
+          touch $TRACKING_FILE
+
+          echo "Downloading package info from NPM..."
+          curl -sL -o $JSON_FILE $JSON_URL
+          
+          # Define the date range for processing
+          START_DATE_TS=$(date -d "2024-03-01" +%s)
+          END_DATE_TS=$(date -d "yesterday" +%s)
+          
+          # Get and sort all date-tagged versions from the downloaded JSON file
+          DATE_KEYS=$(jq -r '.["dist-tags"] | keys[] | select(. | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))' $JSON_FILE | sort)
+
+          for DATE_STR in $DATE_KEYS; do
+            CURRENT_DATE_TS=$(date -d "$DATE_STR" +%s)
+
+            # Skip if the date is outside our desired range
+            if (( CURRENT_DATE_TS < START_DATE_TS || CURRENT_DATE_TS > END_DATE_TS )); then
+              continue
+            fi
+            
+            VERSION=$(jq -r --arg ds "$DATE_STR" '.["dist-tags"][$ds]' $JSON_FILE)
+            
+            # Check if this version has already been processed by reading the log file
+            if grep -qxF "$VERSION" $TRACKING_FILE; then
+              echo "⚪ SKIPPING: Version $VERSION ($DATE_STR) is already processed."
+              continue
+            fi
+
+            echo "🔵 PROCESSING: Version $VERSION ($DATE_STR)"
+            TARBALL_URL=$(jq -r --arg v "$VERSION" '.versions[$v].dist.tarball' $JSON_FILE)
+
+            if [[ -z "$TARBALL_URL" || "$TARBALL_URL" == "null" ]]; then
+              echo "  - ⚠️ WARNING: Tarball URL not found. Skipping."
+              continue
+            fi
+
+            # Create a temporary directory for processing this version
+            TEMP_DIR="temp_extract_$VERSION"
+            mkdir -p $TEMP_DIR
+            
+            echo "  - Downloading and extracting archive..."
+            # Download and pipe directly to tar for extraction
+            curl -sL "$TARBALL_URL" | tar -xz -C $TEMP_DIR --strip-components=1
+
+            echo "  - Uploading contents to BunnyCDN..."
+            UPLOAD_SUCCESS=true
+            DATE_FORMAT_BUNNY=$(date -d "$DATE_STR" +%Y%m%d)
+
+            # Loop through all extracted files, excluding the ones we don't need
+            find "$TEMP_DIR" -type f ! -name 'index.js' ! -name 'package.json' | while read -r FILE_PATH; do
+              RELATIVE_PATH="${FILE_PATH#$TEMP_DIR/}"
+              REMOTE_PATH="$DATE_FORMAT_BUNNY/$RELATIVE_PATH"
+              
+              # Upload the file to BunnyCDN using a PUT request
+              RESPONSE_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                -X PUT "https://storage.bunnycdn.com/$BUNNY_ZONE/$REMOTE_PATH" \
+                --header "AccessKey: $BUNNY_STORAGE_KEY" \
+                --data-binary "@$FILE_PATH")
+
+              if [[ "$RESPONSE_CODE" -ne 201 ]]; then
+                echo "  - ❌ ERROR: Failed to upload $RELATIVE_PATH (Status: $RESPONSE_CODE)"
+                # Signal failure to the parent script
+                touch "$TEMP_DIR/upload.failed"
+                break
+              fi
+            done
+            
+            # Check if the upload loop failed
+            if [[ -f "$TEMP_DIR/upload.failed" ]]; then
+              UPLOAD_SUCCESS=false
+            fi
+
+            # Log success or handle failure
+            if $UPLOAD_SUCCESS; then
+              echo "  - ✅ SUCCESS: All files for version $VERSION uploaded."
+              echo "$VERSION" >> $TRACKING_FILE
+            else
+              echo "  - ❌ ERROR: Upload failed. Stopping all further processing."
+              rm -rf "$TEMP_DIR" # Clean up failed attempt
+              exit 1 # Exit the entire script with an error
+            fi
+            
+            # Clean up the temporary directory on success
+            rm -rf "$TEMP_DIR"
+          done
+
+          echo "🎉 Workflow finished."
+
+      # Step 4: Commits the updated log file back to your repository
+      - name: Commit Processed Versions Log
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "chore: Update processed currency versions log"
+          file_pattern: "processed_versions.log"
